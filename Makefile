@@ -26,7 +26,7 @@ else
 endif
 
 EXTENSION = pg_net
-EXTVERSION = 0.20.2
+EXTVERSION = 0.20.0
 
 DATA = $(wildcard sql/*--*.sql)
 
@@ -45,8 +45,16 @@ else
 OBJS = $(patsubst $(SRC_DIR)/%.c, src/%.o, $(SRC)) # if no BUILD_DIR, just build on src so standard PGXS `make` works
 endif
 
-PG_CONFIG = pg_config
+PG_CONFIG ?= pg_config
 SHLIB_LINK = -lcurl
+
+# YugabyteDB specific modifications
+# Ensure the extension is built with proper flags for YugabyteDB
+ifdef BUILD_DIR
+# When building in YugabyteDB context, use the build directory
+else
+# For standalone builds, use standard PGXS
+endif
 
 # Find <curl/curl.h> from system headers
 PG_CPPFLAGS := $(CPPFLAGS) -DEXTVERSION=\"$(EXTVERSION)\"
@@ -78,4 +86,4 @@ include $(PGXS)
 
 .PHONY: test
 test:
-	net-with-nginx python -m pytest -s -vv
+	python -m pytest -s -vv

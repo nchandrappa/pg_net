@@ -355,3 +355,140 @@ $$;
 grant usage on schema net to PUBLIC;
 grant all on all sequences in schema net to PUBLIC;
 grant all on all tables in schema net to PUBLIC;
+
+create schema if not exists rag;
+
+CREATE TYPE rag.ai_provider_enum AS ENUM (
+  'OPENAI', 'HUGGINGFACE', 'ANTHROPIC', 'COHERE', 'GOOGLE', 'AZURE', 'CUSTOM'
+);
+
+CREATE TABLE rag.pg_rag_source (
+  source_id SERIAL PRIMARY KEY,
+  source_uri TEXT,
+
+  -- destination table name (default: pg_rag_default_store)
+  rag_index_name VARCHAR(50) NOT NULL DEFAULT 'pg_rag_default_store',
+
+  -- Provider and Embedding model (default: OPENAI)
+  ai_provider rag.ai_provider_enum NOT NULL DEFAULT 'OPENAI',
+  embedding_model_params JSONB NOT NULL DEFAULT '{}',
+
+  -- refresh frequency (in seconds)
+  refresh_frequency_seconds INTEGER NOT NULL DEFAULT 3600
+);
+
+CREATE TYPE rag.pipeline_status_enum AS ENUM (
+  'PENDING', 'QUEUED', 'PROCESSING', 'COMPLETED', 'FAILED', 'RETRYING'
+);
+
+CREATE TABLE rag.pg_rag_pipeline (
+  pipeline_id BIGSERIAL PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES rag.pg_rag_source(source_id),
+  
+  -- Current state
+  status rag.pipeline_status_enum NOT NULL DEFAULT 'PENDING',
+  
+  -- Timing
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  started_at TIMESTAMP,
+  completed_at TIMESTAMP,
+
+
+  -- embedding generation tracking
+  chunks_processed INTEGER,
+  embeddings_generated INTEGER,
+  
+  -- Metadata (captured at pipeline start, never changes)
+  rag_index_name VARCHAR(50) NOT NULL,
+  metadata_snapshot JSONB NOT NULL, -- Contains all config at time of execution
+  
+  -- Progress tracking
+  current_step VARCHAR(50),
+  error_message TEXT,
+  retry_count INTEGER DEFAULT 0
+);
+
+
+-- ============================================
+-- METADATA SNAPSHOT (Immutable config at execution time)
+-- ============================================
+-- Example of what gets stored in metadata_snapshot JSONB:
+-- {
+--   "document_uri": "https://...",
+--   "document_type": "PDF",
+--   "partition_strategy": "semantic_chunking",
+--   "chunk_size": 512,
+--   "overlap": 50,
+--   "vector_store_name": "main_store",
+--   "embedding_model": "text-embedding-3-small",
+--   "processing_config": {...}
+-- }
+
+-- CREATE TABLE rag.pg_rag_pipeline_progress_stats (
+--   id BIGSERIAL PRIMARY KEY,
+--   pipeline_id BIGINT NOT NULL,
+  
+--   chunks_processed INTEGER,
+--   chunks_total INTEGER,
+--   embeddings_created INTEGER,
+  
+--   last_update TIMESTAMP NOT NULL DEFAULT NOW(),
+  
+--   FOREIGN KEY (pipeline_id) REFERENCES rag.pg_rag_pipeline_active(pipeline_id)
+-- );
+
+CREATE TYPE rag.pipeline_event_type_enum AS ENUM (
+  'CREATED', 'QUEUED', 'STARTED', 'STEP_COMPLETED', 
+  'STEP_FAILED', 'COMPLETED', 'FAILED', 'RETRIED'
+);
+                                
+CREATE TABLE rag.pg_rag_pipeline_hist (
+  id BIGSERIAL PRIMARY KEY,
+  pipeline_id BIGINT NOT NULL,
+  document_id INTEGER NOT NULL,
+  
+  event_type rag.pipeline_event_type_enum NOT NULL,
+  occurred_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  
+  -- Immutable event data
+  event_data JSONB, -- Contains step details, metrics, etc.
+  
+  -- For tracing
+  event_source VARCHAR(100) -- 'pg_cron', 'api', 'trigger', 'retry_job'
+);
+
+CREATE TABLE pg_rag_default_store (
+  id SERIAL PRIMARY KEY,
+  chunk_text TEXT NOT NULL,
+  embeddings vector(1536) NOT NULL,
+  source_id INTEGER NOT NULL,
+  metadata_filters JSONB NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION rag._start_processing_rag_documents()
+RETURNS TRIGGER AS
+$$
+BEGIN
+
+  PERFORM net.http_get(
+    'http://localhost:15434/embed?source_id=' || NEW.source_id ||
+    '&source_uri=' || NEW.source_uri ||
+    '&rag_index_name=' || NEW.rag_index_name ||
+    '&ai_provider=' || NEW.ai_provider ||
+    '&chunk_embedding_kwargs=' || NEW.embedding_model_params 
+  );
+
+  RETURN NEW;
+
+END;
+$$
+LANGUAGE plpgsql;
+
+CREATE TRIGGER _pg_rag_invoke_pipeline_trigger
+  AFTER INSERT ON rag.pg_rag_source
+  FOR EACH ROW
+  EXECUTE PROCEDURE rag._start_processing_rag_documents();
+
+grant usage on schema rag to PUBLIC;
+grant all on all sequences in schema rag to PUBLIC;
+grant all on all tables in schema rag to PUBLIC;
